@@ -1,5 +1,26 @@
-/* raylib-sys
-   build.rs - Cargo build script
+/* raylib-sys/build.rs - Cargo build script (sola-raylib fork v1.3)
+
+Fork changes vs upstream: the Android arm below is rewritten for the
+Usagi Engine Android export (NativeActivity):
+- NDK discovery chain (ANDROID_NDK_HOME -> ANDROID_NDK_ROOT ->
+  ANDROID_HOME/ndk newest -> Android Studio defaults) instead of a hard
+  ANDROID_NDK_HOME requirement.
+- API level from ANDROID_API_LEVEL (default 28: bionic APIs the engine's
+  Rust std references, like getrandom, need 28) instead of parsing the
+  bare `aarch64-linux-android` triple, which carries no number.
+- ABI map covers arm64-v8a, armeabi-v7a and x86_64 (Rust triples
+  aarch64-linux-android / armv7-linux-androideabi / x86_64-linux-android).
+- Compiles the NDK glue under -DANativeActivity_onCreate=\
+  __sola_anative_activity_on_create so the engine crate can re-export the
+  framework entry through a #[no_mangle] forwarder: rustc's cdylib version
+  script hides static-archive symbols from the framework's dlsym, and lld
+  gives version-script patterns precedence over
+  --export-dynamic-symbol, so linker-flag approaches silently produce a
+  .so the framework cannot load.
+- Appends the `sola-android-glue` accessor block to the vendored
+  platforms/rcore_android.c (idempotent, marker-guarded) exposing
+  sola_android_asset_manager() / sola_android_data_path() to Rust.
+- Bindgen for Android runs against the NDK sysroot.
 
 Copyright (c) 2018-2019 Paul Clement (@deltaphc)
 
@@ -221,41 +242,51 @@ fn build_with_cmake(src_path: &str) {
         }
         Platform::RPI => conf.define("PLATFORM", "Raspberry Pi"),
         Platform::Android => {
-            // get required env variables
-            let android_ndk_home = env::var("ANDROID_NDK_HOME")
-                .expect("Please set the environment variable: ANDROID_NDK_HOME:(e.g /home/u/Android/Sdk/ndk/VXXX/)");
-            let android_platform = target.split("-").last().expect("fail to parse the android version of the target triple, example:'aarch64-linux-android25'");
-            let abi_version = android_platform
-                .split("-")
-                .last()
-                .expect("Could not get abi version. Is ANDROID_PLATFORM valid?");
-            let toolchain_file =
-                format!("{}/build/cmake/android.toolchain.cmake", android_ndk_home);
-            // Detect ANDROID_ABI using the target triple
+            let ndk = android_ndk_root();
+            let api = android_api_level();
+            let android_platform = format!("android-{api}");
+            let toolchain_file = format!(
+                "{}/build/cmake/android.toolchain.cmake",
+                ndk.display()
+            );
+            // Detect ANDROID_ABI using the target triple. Rust triple ->
+            // NDK ABI; `x86` (i686) is included for completeness.
             let android_arch_abi = match target.as_str() {
                 "aarch64-linux-android" => "arm64-v8a",
                 "armv7-linux-androideabi" => "armeabi-v7a",
-                _ => panic!("Unsupported target triple for Android"),
+                "x86_64-linux-android" => "x86_64",
+                "i686-linux-android" => "x86",
+                _ => panic!(
+                "Unsupported target triple for Android: {}\n\
+                 (expected aarch64-linux-android, armv7-linux-androideabi, \
+                 x86_64-linux-android or i686-linux-android)",
+                target
+            ),
             };
-            // we'll set as many variables as possible according to:
             // https://developer.android.com/ndk/guides/cmake#command-line_1
             // https://cmake.org/cmake/help/v3.31/manual/cmake-toolchains.7.html#cross-compiling-for-android-with-the-ndk
-            // how to build:
-            // 0) set the correct linker in your game project's Cargo.toml (note: platform number should match):
-            // [target.aarch64-linux-android]
-            // linker = "/home/u/Android/Sdk/ndk/28.0.12433566/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android<PLATFORM_NUMBER>-clang"
-
-            // 1) set env variable ANDROID_NDK_HOME
-            // 2) compile with: `cargo ndk -t <ARCH> -p <PLATFORM_NUMBER> -o ./jniLibs build`
-            // example(cargo ndk -t arm64-v8a -p 25 -o ./jniLibs build)
-
-            conf.define("CMAKE_SYSTEM_NAME", "Android")
+            // The engine's export sets the per-API clang wrapper as the
+            // cargo linker (e.g. aarch64-linux-android28-clang); this arm
+            // only drives the C side.
+            // Silence the C warnings the NDK clang raises in raylib; the
+            // engine builds with warnings-as-errors on its own crates, not
+            // on raylib's C.
+            let builder = builder.cflag("-w");
+            // The NDK's android_native_app_glue defines
+            // ANativeActivity_onCreate. Renaming it lets the engine crate
+            // re-export the framework entry under its own #[no_mangle]
+            // symbol, which survives the cdylib version script that would
+            // otherwise hide symbols pulled in from this static archive.
+            let builder = builder
+                .cflag("-DANativeActivity_onCreate=__sola_anative_activity_on_create");
+            builder
+                .define("CMAKE_SYSTEM_NAME", "Android")
                 .define("PLATFORM", "Android")
-                .define("CMAKE_SYSTEM_VERSION", abi_version)
+                .define("CMAKE_SYSTEM_VERSION", api.to_string())
                 .define("ANDROID_ABI", android_arch_abi)
                 .define("CMAKE_ANDROID_ARCH_ABI", android_arch_abi)
-                .define("CMAKE_ANDROID_NDK", &android_ndk_home)
-                .define("ANDROID_PLATFORM", android_platform)
+                .define("CMAKE_ANDROID_NDK", &ndk)
+                .define("ANDROID_PLATFORM", &android_platform)
                 .define("CMAKE_TOOLCHAIN_FILE", &toolchain_file)
         }
     };
@@ -475,6 +506,52 @@ fn gen_bindings() {
             builder = builder
                 .clang_arg(format!("--sysroot={}", sysroot.display()))
                 .clang_arg(format!("-I{}", sysroot.join("include").display()));
+        }
+    }
+
+    // Android: bindgen must see the NDK sysroot (bionic headers, GLES2
+    // headers for PLATFORM_ANDROID's rlgl include path) or libclang fails
+    // on the platform's includes. Host libclang + target/sysroot args are
+    // enough — bindings are declarations only, nothing here is compiled.
+    if platform == Platform::Android {
+        let ndk = android_ndk_root();
+        let api = android_api_level();
+        let tag = android_host_tag();
+        let sysroot = ndk.join("toolchains/llvm/prebuilt").join(tag).join("sysroot");
+        let sysroot_triple = match target.as_str() {
+            "aarch64-linux-android" => "aarch64-linux-android",
+            "armv7-linux-androideabi" => "arm-linux-androideabi",
+            "x86_64-linux-android" => "x86_64-linux-android",
+            "i686-linux-android" => "i686-linux-android",
+            _ => target.as_str(),
+        };
+        // clang's builtin headers (stdarg.h and friends) live under the
+        // toolchain's lib/clang/<ver>/include — the sysroot does not carry
+        // them, and libclang loaded from a shared library (no bundled
+        // resource dir) looks for them there.
+        let builtin_inc = std::fs::read_dir(
+            ndk.join("toolchains/llvm/prebuilt").join(tag).join("lib/clang"),
+        )
+        .ok()
+        .and_then(|entries| {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("include"))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            dirs.pop()
+        });
+        builder = builder
+            .clang_arg(format!("--target={target}{api}"))
+            .clang_arg(format!("--sysroot={}", sysroot.display()))
+            .clang_arg(format!("-I{}/usr/include", sysroot.display()))
+            .clang_arg(format!(
+                "-I{}/usr/include/{sysroot_triple}",
+                sysroot.display()
+            ));
+        if let Some(inc) = builtin_inc {
+            builder = builder.clang_arg(format!("-I{}", inc.display()));
         }
     }
 
@@ -723,6 +800,14 @@ fn main() {
     if is_directory_empty(raylib_src) {
         panic!("raylib source does not exist in: `raylib-sys/raylib`. Please copy it in");
     }
+    if platform == Platform::Android {
+        // The engine's Android bridge (Usagi core/platform/android.rs)
+        // reads the AAssetManager and the app's private data path through
+        // these two C accessors, which live inside raylib's own android
+        // platform file next to the `platform` static they read. Appended
+        // before the cmake configure so this build compiles them.
+        append_android_glue_accessors(raylib_src);
+    }
     build_with_cmake(raylib_src);
 
     gen_bindings();
@@ -764,7 +849,9 @@ fn main() {
 
 fn emit_env_change_triggers() {
     for name in [
+        "ANDROID_API_LEVEL",
         "ANDROID_NDK_HOME",
+        "ANDROID_NDK_ROOT",
         "CMAKE_GENERATOR",
         "EMCC_CFLAGS",
         "EMCMAKE",
@@ -778,6 +865,148 @@ fn emit_env_change_triggers() {
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
+}
+
+// ---- sola-raylib fork: Android support (build.rs v1.3) -------------------
+
+/// minSdk / the NDK API level the Android C side compiles against.
+///
+/// Floor is 28 (Android 9.0): the engine's Rust std references bionic
+/// symbols that only exist from API 28 (notably `getrandom`, which Rust's
+/// hashmap seeding calls), and a cdylib referencing a newer bionic symbol
+/// than the device's API level dies at dlopen with UnsatisfiedLinkError —
+/// the exact "installs fine, crashes on launch" failure. Overridable with
+/// ANDROID_API_LEVEL for experiments; 28 matches the engine export's
+/// manifest floor.
+/// Host tag under `<ndk>/toolchains/llvm/prebuilt/` (same table the
+/// engine export uses).
+fn android_host_tag() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows-x86_64"
+    } else if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else {
+        "linux-x86_64"
+    }
+}
+
+fn android_api_level() -> u32 {
+    env::var("ANDROID_API_LEVEL")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(28)
+}
+
+/// NDK discovery chain, mirroring the engine export's
+/// `find_android_ndk` so both sides of one build agree on one NDK:
+/// ANDROID_NDK_HOME, then ANDROID_NDK_ROOT, then the newest
+/// `ndk/<version>` under ANDROID_HOME / ANDROID_SDK_ROOT (plus the legacy
+/// `ndk-bundle`), else the Android Studio default locations.
+fn android_ndk_root() -> PathBuf {
+    let probe = |p: &Path| {
+        p.join("toolchains/llvm/prebuilt").is_dir()
+            || p.join("build/cmake/android.toolchain.cmake").is_file()
+    };
+    for key in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+        if let Ok(v) = env::var(key) {
+            let p = PathBuf::from(&v);
+            if probe(&p) {
+                return p;
+            }
+            println!(
+                "cargo:warning={key}={v} does not look like an NDK root; probing other locations"
+            );
+        }
+    }
+    let mut roots: Vec<PathBuf> = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+        .iter()
+        .filter_map(|k| env::var(k).ok())
+        .map(PathBuf::from)
+        .collect();
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        roots.push(home.join("Android/Sdk"));
+        roots.push(home.join("Library/Android/sdk"));
+    }
+    for root in roots {
+        for dir_key in ["ndk", "ndk-bundle"] {
+            let base = root.join(dir_key);
+            if dir_key == "ndk-bundle" && base.is_dir() && probe(&base) {
+                return base;
+            }
+            let mut versions: Vec<(u32, PathBuf)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&base) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let major = name
+                        .split(['.', '-'])
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok());
+                    if probe(&entry.path()) {
+                        if let Some(v) = major {
+                            versions.push((v, entry.path()));
+                        }
+                    }
+                }
+            }
+            if let Some((_, p)) = versions.into_iter().max_by_key(|(v, _)| *v) {
+                return p;
+            }
+        }
+    }
+    panic!(
+        "could not locate the Android NDK. Set ANDROID_NDK_HOME (or \
+         ANDROID_NDK_ROOT) to your NDK install, or install it via \
+         Android Studio / `sdkmanager \"ndk;27.0.12077973\"`."
+    );
+}
+
+/// Appends the `sola-android-glue` accessor block to the vendored
+/// `platforms/rcore_android.c` (idempotent, marker-guarded).
+///
+/// The block exposes the two pointers Usagi's Android bridge needs — the
+/// AAssetManager (for reading `assets/game.usagi` out of the APK) and the
+/// NativeActivity `internalDataPath` (the app-private save root) — to
+/// Rust as plain C functions. Doing it in C keeps the `android_app` /
+/// `ANativeActivity` struct layouts (which shift between NDK releases)
+/// out of Rust: the accessors read `platform.app`, the file-static the
+/// same file defines when `android_main` runs.
+fn append_android_glue_accessors(raylib_src: &str) {
+    let path = PathBuf::from(raylib_src).join("src/platforms/rcore_android.c");
+    let source = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "failed to read {} for the Android glue block: {e}",
+            path.display()
+        )
+    });
+    if source.contains("sola-android-glue") {
+        return;
+    }
+    let glue = r#"
+
+// sola-android-glue: begin (appended by raylib-sys build.rs v1.3; safe to
+// commit — the marker keeps the append idempotent across builds)
+void *sola_android_asset_manager(void) {
+    if (platform.app == NULL || platform.app->activity == NULL) return NULL;
+    return (void *)platform.app->activity->assetManager;
+}
+
+const char *sola_android_data_path(void) {
+    if (platform.app == NULL || platform.app->activity == NULL) return NULL;
+    return platform.app->activity->internalDataPath;
+}
+// sola-android-glue: end
+"#;
+    let mut patched = source;
+    if !patched.ends_with('\n') {
+        patched.push('\n');
+    }
+    patched.push_str(glue);
+    std::fs::write(&path, patched).unwrap_or_else(|e| {
+        panic!(
+            "failed to append the Android glue block to {}: {e}",
+            path.display()
+        )
+    });
 }
 
 #[must_use]
@@ -902,3 +1131,4 @@ struct BuildSettings {
     pub platform_os: PlatformOS,
     pub bundled_glfw: bool,
 }
+

@@ -1,4 +1,15 @@
+//! raylib/src/core/input.rs (v1.1)
 //! Keyboard, Controller, and Mouse related functions
+//!
+//! sola-raylib fork v1.1: the GLFW joystick extern and its call site are now
+//! gated on `not(target_os = "android")` alongside wasm32/SDL. On Android,
+//! raylib has no GLFW — the framework input arrives through the NDK's
+//! AInputEvent path inside rcore_android.c — and an unresolved extern here
+//! emitted a PLT relocation into the final cdylib that bionic cannot
+//! resolve at dlopen time. That produced `UnsatisfiedLinkError` (the app
+//! dies on launch before any engine code runs) on every Android device;
+//! gamepad detection now just trusts raylib's `IsGamepadAvailable`, which
+//! on the Android backend only reports mapped gamepads anyway.
 use raylib_sys::TraceLogLevel;
 
 use crate::consts::Gesture;
@@ -15,7 +26,14 @@ use std::ffi::CStr;
 // as a joystick. `glfwJoystickIsGamepad` is true only for devices with a valid
 // gamepad mapping, which is exactly the set raylib's GLFW input path can read.
 // Not declared on the SDL backend, where GLFW is absent and SDL already filters.
-#[cfg(all(not(feature = "sdl"), not(target_arch = "wasm32")))]
+// Not declared on Android either: there is no GLFW in the Android backend and
+// the symbol does not exist in bionic, so the extern alone made every Android
+// cdylib fail to load (fork v1.1 launch-crash fix).
+#[cfg(all(
+    not(feature = "sdl"),
+    not(target_arch = "wasm32"),
+    not(target_os = "android")
+))]
 extern "C" {
     fn glfwJoystickIsGamepad(jid: std::ffi::c_int) -> std::ffi::c_int;
 }
@@ -111,18 +129,24 @@ impl RaylibHandle {
     /// valid gamepad mapping (`glfwJoystickIsGamepad`), so non-controller
     /// devices that GLFW registers as joysticks (mainboard sensors, some
     /// keyboards) are not reported. This matches the SDL backend, which only
-    /// surfaces mapped controllers.
+    /// surfaces mapped controllers. Android and wasm trust raylib's verdict:
+    /// Android has no GLFW (fork v1.1), and raylib's Android/WASM input
+    /// backends already surface only real gamepads.
     #[inline]
     pub fn is_gamepad_available(&self, gamepad: i32) -> bool {
         unsafe {
             if !ffi::IsGamepadAvailable(gamepad) {
                 return false;
             }
-            #[cfg(all(not(feature = "sdl"), not(target_arch = "wasm32")))]
+            #[cfg(all(
+                not(feature = "sdl"),
+                not(target_arch = "wasm32"),
+                not(target_os = "android")
+            ))]
             {
                 glfwJoystickIsGamepad(gamepad) != 0
             }
-            #[cfg(any(feature = "sdl", target_arch = "wasm32"))]
+            #[cfg(any(feature = "sdl", target_arch = "wasm32", target_os = "android"))]
             {
                 true
             }
@@ -540,3 +564,4 @@ pub fn key_from_i32(key: i32) -> Option<crate::consts::KeyboardKey> {
         _ => None,
     }
 }
+
