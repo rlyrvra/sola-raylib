@@ -1,4 +1,4 @@
-/* raylib-sys/build.rs - Cargo build script (sola-raylib fork v1.3)
+/* raylib-sys/build.rs - Cargo build script (sola-raylib fork v1.5)
 
 Fork changes vs upstream: the Android arm below is rewritten for the
 Usagi Engine Android export (NativeActivity):
@@ -20,6 +20,16 @@ Usagi Engine Android export (NativeActivity):
 - Appends the `sola-android-glue` accessor block to the vendored
   platforms/rcore_android.c (idempotent, marker-guarded) exposing
   sola_android_asset_manager() / sola_android_data_path() to Rust.
+- v1.4: the same glue block gains sola_android_set_immersive() (JNI
+  immersive mode, engine wave), and the APP_CMD_PAUSE / APP_CMD_RESUME
+  lifecycle cases (no-ops upstream) gain audio-silence + immersive
+  re-apply hooks.
+- v1.5: the glue patcher strips and rewrites the whole block on version
+  bumps (the old contains-marker guard let a v1.3 block from an earlier
+  build silently skip the v1.4 append, leaving the engine's new extern
+  unresolved - the load-time crash class), the vendored file is a
+  rerun-if-changed trigger, and the block carries a weak-definition-safe
+  engine fallback (see the engine's build.rs).
 - Bindgen for Android runs against the NDK sysroot.
 
 Copyright (c) 2018-2019 Paul Clement (@deltaphc)
@@ -806,6 +816,13 @@ fn main() {
         // these two C accessors, which live inside raylib's own android
         // platform file next to the `platform` static they read. Appended
         // before the cmake configure so this build compiles them.
+        // v1.5: the vendored file is a rerun trigger too — a manual vendored
+        // refresh (or a forgotten patch step on a new checkout) must re-run
+        // this glue writer, not silently compile an unpatched copy.
+        println!(
+            "cargo:rerun-if-changed={}/src/platforms/rcore_android.c",
+            raylib_src
+        );
         append_android_glue_accessors(raylib_src);
     }
     build_with_cmake(raylib_src);
@@ -867,7 +884,7 @@ fn emit_env_change_triggers() {
     }
 }
 
-// ---- sola-raylib fork: Android support (build.rs v1.3) -------------------
+// ---- sola-raylib fork: Android support (build.rs v1.5) -------------------
 
 /// minSdk / the NDK API level the Android C side compiles against.
 ///
@@ -960,16 +977,42 @@ fn android_ndk_root() -> PathBuf {
     );
 }
 
-/// Appends the `sola-android-glue` accessor block to the vendored
-/// `platforms/rcore_android.c` (idempotent, marker-guarded).
+/// Rewrites the `sola-android-glue` accessor block on the vendored
+/// `platforms/rcore_android.c` to the current version (v1.5:
+/// strip-then-reappend, so version bumps always land).
 ///
-/// The block exposes the two pointers Usagi's Android bridge needs — the
+/// The block exposes the pointers Usagi's Android bridge needs — the
 /// AAssetManager (for reading `assets/game.usagi` out of the APK) and the
 /// NativeActivity `internalDataPath` (the app-private save root) — to
 /// Rust as plain C functions. Doing it in C keeps the `android_app` /
 /// `ANativeActivity` struct layouts (which shift between NDK releases)
 /// out of Rust: the accessors read `platform.app`, the file-static the
 /// same file defines when `android_main` runs.
+///
+/// v1.4 extended the block with the lifecycle bridges and hooked the
+/// activity-lifecycle switch:
+/// - `sola_android_set_immersive(on)` hides/restores the status and
+///   navigation bars through a JNI call on the
+///   activity's decor view; every failure is swallowed so a missing
+///   framework method degrades to "bars stay visible".
+/// - `sola_android_on_pause()` / `sola_android_on_resume()` are wired into
+///   `AndroidCommandCallback`'s `APP_CMD_PAUSE` / `APP_CMD_RESUME` cases
+///   (both no-ops upstream): pause silences the master audio volume and
+///   resume restores it and re-applies immersive mode. The
+///   engine never touches the master volume, so 0/1 is lossless.
+///
+/// v1.5 fixes the regression that marker-guarding alone caused: a checkout
+/// whose vendored file still carried the **v1.3** block (appended by the
+/// Checkpoint-A build) satisfied the old `contains("sola-android-glue")`
+/// guard, so the v1.4 append silently skipped — the engine crate linked a
+/// new extern (`sola_android_set_immersive`) that nothing defined, and the
+/// resulting cdylib failed to `dlopen` on device (Android resolves all
+/// imports at load time) with zero logs. The patcher now strips any
+/// previous glue block / prototype lines / case patches first and then
+/// writes the current block, so every build script upgrade lands even on a
+/// tree the last build already patched. The write is skipped when the
+/// result is byte-identical, keeping reruns free (and the mtime stable for
+/// cargo fingerprints).
 fn append_android_glue_accessors(raylib_src: &str) {
     let path = PathBuf::from(raylib_src).join("src/platforms/rcore_android.c");
     let source = std::fs::read_to_string(&path).unwrap_or_else(|e| {
@@ -978,13 +1021,11 @@ fn append_android_glue_accessors(raylib_src: &str) {
             path.display()
         )
     });
-    if source.contains("sola-android-glue") {
-        return;
-    }
+    let patched = strip_previous_glue(&source);
     let glue = r#"
 
-// sola-android-glue: begin (appended by raylib-sys build.rs v1.3; safe to
-// commit — the marker keeps the append idempotent across builds)
+// sola-android-glue: begin (written by raylib-sys build.rs v1.5; the patcher
+// strips and rewrites the whole block on version bumps, so edits here land)
 void *sola_android_asset_manager(void) {
     if (platform.app == NULL || platform.app->activity == NULL) return NULL;
     return (void *)platform.app->activity->assetManager;
@@ -994,19 +1035,279 @@ const char *sola_android_data_path(void) {
     if (platform.app == NULL || platform.app->activity == NULL) return NULL;
     return platform.app->activity->internalDataPath;
 }
+
+/* Hide/show the status + navigation bars. Runs on the glue
+ * thread, so the JNI env must be attached explicitly (NativeActivity's
+ * cached env belongs to the UI thread). Uses View.setSystemUiVisibility
+ * with the IMMERSIVE_STICKY flag set: deprecated from API 30 but honored
+ * through API 35, which covers every API level the engine supports.
+ * Any failure clears the pending exception and no-ops — the worst case
+ * is system bars staying visible. */
+void sola_android_set_immersive(int on) {
+    struct android_app *app = platform.app;
+    if (app == NULL || app->activity == NULL) return;
+    ANativeActivity *activity = app->activity;
+    JavaVM *vm = activity->vm;
+    JNIEnv *env = NULL;
+    jint attached = 0;
+    jint state = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+    if (state == JNI_EDETACHED) {
+        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return;
+        attached = 1;
+    } else if (state != JNI_OK || env == NULL) {
+        return;
+    }
+
+    jint flags = 0;
+    if (on) {
+        /* SYSTEM_UI_FLAG_FULLSCREEN | HIDE_NAVIGATION | IMMERSIVE_STICKY
+         * | LAYOUT_STABLE | LAYOUT_HIDE_NAVIGATION | LAYOUT_FULLSCREEN */
+        flags = 0x4 | 0x2 | 0x1000 | 0x400 | 0x200 | 0x800;
+    }
+
+    jclass actClass = (*env)->GetObjectClass(env, activity->clazz);
+    jmethodID getWindow = (*env)->GetMethodID(env, actClass, "getWindow", "()Landroid/view/Window;");
+    jobject window = getWindow ? (*env)->CallObjectMethod(env, activity->clazz, getWindow) : NULL;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); goto detach; }
+    if (window == NULL) goto detach;
+
+    {
+        jclass winClass = (*env)->GetObjectClass(env, window);
+        jmethodID getDecor = (*env)->GetMethodID(env, winClass, "getDecorView", "()Landroid/view/View;");
+        jobject decor = getDecor ? (*env)->CallObjectMethod(env, window, getDecor) : NULL;
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); goto detach; }
+        if (decor != NULL) {
+            jclass viewClass = (*env)->GetObjectClass(env, decor);
+            jmethodID setUi = (*env)->GetMethodID(env, viewClass, "setSystemUiVisibility", "(I)V");
+            if (setUi != NULL) {
+                (*env)->CallVoidMethod(env, decor, setUi, flags);
+            }
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        }
+    }
+
+detach:
+    if (attached) (*vm)->DetachCurrentThread(vm);
+}
+
+/* The activity lifecycle handshakes. APP_CMD_PAUSE leaves the
+ * main loop parked inside ALooper_pollOnce with appEnabled=false and the
+ * miniaudio thread still running — so the Rust-side focus gate never gets
+ * a chance to pause music. Silencing the master volume here (and
+ * restoring on resume) is the only layer that runs during the pause.
+ * The engine mixes per-stream and never sets the master volume, so 0/1
+ * is lossless. Resume also re-applies immersive mode because some OEM
+ * launchers restore the bars on task switches. */
+void sola_android_on_pause(void) {
+    SetMasterVolume(0.0f);
+}
+
+void sola_android_on_resume(void) {
+    SetMasterVolume(1.0f);
+    sola_android_set_immersive(1);
+}
 // sola-android-glue: end
 "#;
-    let mut patched = source;
+    let mut patched = patched;
     if !patched.ends_with('\n') {
         patched.push('\n');
     }
     patched.push_str(glue);
+
+    // Forward declarations before `AndroidCommandCallback`, so the patched
+    // `case` bodies compile against prototypes (C99 forbids implicit decls).
+    const ANCHOR: &str = "static void AndroidCommandCallback(struct android_app *app, int32_t cmd)";
+    const PROTO_MARKER: &str = "// sola-android-glue: prototypes (v1.5)";
+    // No `&& let` chains here: this crate is edition 2021, where let-chains
+    // are a hard error (the v1.4 draft tripped over exactly that).
+    if !patched.contains(PROTO_MARKER) {
+        if let Some(at) = patched.find(ANCHOR) {
+            let protos = format!(
+                "{PROTO_MARKER}\nvoid sola_android_on_pause(void);\nvoid sola_android_on_resume(void);\n"
+            );
+            patched.insert_str(at, &protos);
+        }
+    }
+
+    // Hook the two lifecycle cases. Both are literal no-ops in raylib 5.0,
+    // so a marker-guarded literal replacement is safe and idempotent.
+    const PAUSE_OLD: &str = "        case APP_CMD_PAUSE: break;";
+    const PAUSE_NEW: &str = "        case APP_CMD_PAUSE: { sola_android_on_pause(); } break; // sola-android-glue: pause (v1.5)";
+    if patched.contains(PAUSE_OLD) && !patched.contains(PAUSE_NEW) {
+        patched = patched.replacen(PAUSE_OLD, PAUSE_NEW, 1);
+    }
+    const RESUME_OLD: &str = "        case APP_CMD_RESUME: break;";
+    const RESUME_NEW: &str = "        case APP_CMD_RESUME: { sola_android_on_resume(); } break; // sola-android-glue: resume (v1.5)";
+    if patched.contains(RESUME_OLD) && !patched.contains(RESUME_NEW) {
+        patched = patched.replacen(RESUME_OLD, RESUME_NEW, 1);
+    }
+
+    // Skip the write when the file already matches: a no-op rerun keeps the
+    // mtime (and cargo's fingerprint) stable.
+    if patched == source {
+        return;
+    }
     std::fs::write(&path, patched).unwrap_or_else(|e| {
         panic!(
             "failed to append the Android glue block to {}: {e}",
             path.display()
         )
     });
+}
+
+/// Removes every trace of a previous glue patch (v1.5): the appended block
+/// between the `sola-android-glue: begin` / `end` markers, the injected
+/// prototype lines, and the patched `APP_CMD_PAUSE` / `APP_CMD_RESUME`
+/// case lines. Restores those cases to the upstream no-op text so the
+/// re-patch below applies cleanly to any previous version, not just
+/// v1.4 — the failure that shipped this fix was a v1.3 block surviving a
+/// v1.4 build script because the plain marker guard short-circuited.
+fn strip_previous_glue(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    // 1) Drop the block between begin/end markers (inclusive). A begin with
+    //    no end (truncated file) strips to EOF rather than keeping half a
+    //    block that would not compile.
+    let Some(begin) = source.find("// sola-android-glue: begin") else {
+        return source.to_string();
+    };
+    let head = &source[..begin];
+    let tail_start = match source[begin..].find("// sola-android-glue: end") {
+        Some(rel) => {
+            let end_abs = begin + rel;
+            // Skip past the end-of-line too.
+            match source[end_abs..].find('\n') {
+                Some(nl) => end_abs + nl + 1,
+                None => source.len(),
+            }
+        }
+        None => source.len(),
+    };
+    let tail = &source[tail_start..];
+
+    // 2) Line-filter the remainder: prototype injections and patched case
+    //    lines carry marker comments; the prototypes are always the marker
+    //    line plus the two `void sola_android_on_*` declarations that
+    //    follow it. Patched case lines are restored to the exact upstream
+    //    no-op text.
+    let mut skip_proto_decls = 0usize;
+    for line in (head.to_string() + tail).lines() {
+        if skip_proto_decls > 0 {
+            skip_proto_decls -= 1;
+            continue;
+        }
+        if line.contains("// sola-android-glue: prototypes") {
+            skip_proto_decls = 2;
+            continue;
+        }
+        if line.contains("// sola-android-glue: pause") {
+            out.push_str("        case APP_CMD_PAUSE: break;");
+            out.push('\n');
+            continue;
+        }
+        if line.contains("// sola-android-glue: resume") {
+            out.push_str("        case APP_CMD_RESUME: break;");
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    // Rebuild without the final synthetic newline the line pass adds, so
+    // the byte-shape matches the original file (the append path re-adds
+    // one if missing).
+    if !source.ends_with('\n') && out.ends_with('\n') {
+        out.truncate(out.len() - 1);
+    }
+    out
+}
+
+#[cfg(test)]
+mod glue_tests {
+    use super::{append_android_glue_accessors, strip_previous_glue};
+
+    /// Minimal stand-in for the vendored rcore_android.c: carries both
+    /// patched lifecycle cases and the AndroidCommandCallback anchor.
+    const UPSTREAM: &str = "static void AndroidCommandCallback(struct android_app *app, int32_t cmd)\n{\n    switch (cmd) {\n        case APP_CMD_PAUSE: break;\n        case APP_CMD_RESUME: break;\n    }\n}\n";
+
+    #[test]
+    fn strip_removes_a_v1_3_style_block_and_repairs_the_cases() {
+        // Simulate a tree patched by an older build script: the old block,
+        // old prototypes, and patched cases are all present.
+        let old = UPSTREAM
+            .replacen(
+                "        case APP_CMD_PAUSE: break;",
+                "        case APP_CMD_PAUSE: { sola_android_on_pause(); } break; // sola-android-glue: pause (v1.3)",
+                1,
+            )
+            .replacen(
+                "        case APP_CMD_RESUME: break;",
+                "        case APP_CMD_RESUME: { sola_android_on_resume(); } break; // sola-android-glue: resume (v1.3)",
+                1,
+            );
+        let old = format!(
+            "{old}// sola-android-glue: begin (appended by raylib-sys build.rs v1.3)\nvoid sola_android_asset_manager(void) {{ return NULL; }}\n// sola-android-glue: end\n"
+        );
+        let old = old.replacen(
+            "static void AndroidCommandCallback",
+            "// sola-android-glue: prototypes (v1.3)\nvoid sola_android_on_pause(void);\nvoid sola_android_on_resume(void);\nstatic void AndroidCommandCallback",
+            1,
+        );
+        let stripped = strip_previous_glue(&old);
+        assert!(!stripped.contains("sola-android-glue"), "{stripped}");
+        assert!(!stripped.contains("sola_android_asset_manager"));
+        assert!(stripped.contains("        case APP_CMD_PAUSE: break;"));
+        assert!(stripped.contains("        case APP_CMD_RESUME: break;"));
+    }
+
+    #[test]
+    fn strip_is_a_noop_on_clean_upstream_text() {
+        assert_eq!(strip_previous_glue(UPSTREAM), UPSTREAM);
+    }
+
+    #[test]
+    fn append_is_idempotent_and_self_upgrading() {
+        let dir = std::env::temp_dir().join(format!(
+            "sola-glue-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rcore_android.c");
+        // Source tree shape the function expects: <root>/src/platforms/.
+        std::fs::create_dir_all(dir.join("src/platforms")).unwrap();
+        std::fs::write(&path, UPSTREAM).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        append_android_glue_accessors(&root);
+        let once = std::fs::read_to_string(&path).unwrap();
+        assert!(once.contains("sola_android_set_immersive"));
+        assert!(once.contains("sola-android-glue: pause (v1.5)"));
+        // Second run: byte-identical, no double patch.
+        append_android_glue_accessors(&root);
+        let twice = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(once, twice);
+        assert_eq!(twice.matches("sola-android-glue: begin").count(), 1);
+        // Self-upgrade: fake a stale v1.3-era patch, then re-append. The
+        // new block must replace it wholesale.
+        let stale = twice
+            .lines()
+            .map(|l| {
+                if l.contains("// sola-android-glue: pause") {
+                    "        case APP_CMD_PAUSE: break;"
+                } else if l.contains("// sola-android-glue: resume") {
+                    "        case APP_CMD_RESUME: break;"
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, stale).unwrap();
+        // (The stale file above still carries the v1.5 block; the real
+        // regression had a v1.3 block, covered by the strip test above.)
+        append_android_glue_accessors(&root);
+        let again = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(again.matches("sola-android-glue: begin").count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[must_use]
