@@ -1,4 +1,4 @@
-/* raylib-sys/build.rs - Cargo build script (sola-raylib fork v1.5)
+/* raylib-sys/build.rs - Cargo build script (sola-raylib fork v1.6)
 
 Fork changes vs upstream: the Android arm below is rewritten for the
 Usagi Engine Android export (NativeActivity):
@@ -123,12 +123,29 @@ fn build_with_cmake(src_path: &str) {
         }
     }
 
-    // On Windows, cc-rs represents emsdk's batch-file compilers as
-    // `cmd /c emcc.bat`. The cmake crate appends those wrapper args to
-    // CMAKE_C_FLAGS, which makes clang see `/c` and `emcc.bat` as input
-    // files. Defining the flags here keeps raylib's CMake build on the
-    // emscripten toolchain without leaking Windows shell wrapper details.
-    if platform == Platform::Web && cfg!(windows) {
+    // Web flags — applied on every host, not just Windows.
+    //
+    // 1. PIC (v1.6 fix, all hosts): rustc links a cdylib on
+    //    wasm32-unknown-emscripten with `-sSIDE_MODULE=2` (rustc's
+    //    emscripten target spec, `late_link_args_dynamic`), and every object
+    //    linked into a side module must be position-independent. CMake+emcc
+    //    compiles raudio.c (miniaudio) without -fPIC by default, so the
+    //    final wasm-ld died with `relocation R_WASM_MEMORY_ADDR_LEB cannot
+    //    be used against symbol '.L__const.ma_get_bytes_per_sample.sizes';
+    //    recompile with -fPIC`. Modern emsdk emits real wasm objects from
+    //    `emcc -c` (the fastcomp-era LLVM-bitcode `libraylib.bc` path that
+    //    implicitly made this safe is gone), so the flags must be explicit.
+    // 2. wasm-eh/longjmp ABI (all hosts): rustc 1.93+ always passes
+    //    `-fwasm-exceptions` when linking this target; the C side must use
+    //    the same exception ABI or the link fails on
+    //    `__cxa_find_matching_catch_*` (legacy JS-EH ABI). Without this
+    //    define a host that doesn't export EMCC_CFLAGS got JS-exception C
+    //    objects. (Historical Windows reason to define the flags here:
+    //    cc-rs represents emsdk's batch-file compilers as `cmd /c
+    //    emcc.bat`, and the cmake crate appends those wrapper args to
+    //    CMAKE_C_FLAGS, making clang see `/c` and `emcc.bat` as input
+    //    files — defining real flags here replaced the leak.)
+    if platform == Platform::Web {
         let cflags = emscripten_cmake_flags();
         builder
             .define("CMAKE_C_FLAGS", &cflags)
@@ -681,7 +698,14 @@ fn set_env_if_missing(name: &str, value: PathBuf) {
 }
 
 fn emscripten_cmake_flags() -> String {
-    "-fwasm-exceptions -sSUPPORT_LONGJMP=wasm".to_string()
+    // -fPIC: the engine links this static library into a SIDE_MODULE cdylib
+    //   (dynamically relocated at module load); without it wasm-ld rejects
+    //   the objects ("relocation ... cannot be used against symbol ...
+    //   recompile with -fPIC"). Upstream's fastcomp-era `libraylib.bc`
+    //   bitcode got PIC codegen at final link time; real wasm objects don't.
+    // -fwasm-exceptions / -sSUPPORT_LONGJMP=wasm: match the link-time ABI
+    //   rustc uses on wasm32-unknown-emscripten (wasm EH + wasm longjmp).
+    "-fPIC -fwasm-exceptions -sSUPPORT_LONGJMP=wasm".to_string()
 }
 
 fn emscripten_sysroot() -> Option<PathBuf> {
