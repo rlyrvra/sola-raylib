@@ -42,10 +42,11 @@ Emscripten installs separately. Pick one:
 
 > **Pin emsdk to 5.0.6.** emsdk 5.0.7 ships a wasm-opt whose `--asyncify`
 > pass fails on wasm built with `-fwasm-exceptions`
-> (`__asyncify_get_call_index does not exist`). We need both:
-> raylib's audio backend needs ASYNCIFY, and rustc 1.93+ emits
-> `-fwasm-exceptions` unconditionally. Until upstream fixes 5.0.7+,
-> stay on 5.0.6.
+> (`__asyncify_get_call_index does not exist`). That only bites builds
+> that link ASYNCIFY — the classic-loop recipe below does, so examples
+> and games using it stay pinned. A game on `game_loop::run` without
+> ASYNCIFY can build on newer emsdk; the pin is kept for the examples
+> build until every classic loop is gone. See the game-loop section.
 
 Source the env script in any shell where you build:
 
@@ -70,9 +71,16 @@ rustflags = [
     "-C", "link-arg=-sUSE_GLFW=3",
     # Let the wasm heap grow on demand.
     "-C", "link-arg=-sALLOW_MEMORY_GROWTH=1",
-    # raylib's audio backend (miniaudio) busy-waits via `emscripten_sleep(1)`
-    # during WebAudio init. The first sound play aborts without ASYNCIFY.
-    # The classic `while !rl.window_should_close()` loop also needs it.
+    # Needed by the classic `while !rl.window_should_close()` loop: raylib's
+    # web backend implements WindowShouldClose as emscripten_sleep(12), the
+    # one blocking call a synchronous loop yields through. Audio does not
+    # need it: miniaudio's web backend runs the ScriptProcessorNode path,
+    # which creates the AudioContext synchronously inside one EM_ASM and
+    # never sleeps — the emscripten_sleep(1) busy-wait often blamed for it
+    # lives in the AudioWorklet branch, which only builds when
+    # MA_ENABLE_AUDIO_WORKLETS is defined (-DMA_ENABLE_AUDIO_WORKLETS
+    # -sAUDIO_WORKLET=1 -sWASM_WORKERS=1). On game_loop::run (below) you
+    # can drop this flag entirely, audio included.
     "-C", "link-arg=-sASYNCIFY=1",
     # raylib's image and audio loaders reach `fopen` through macros that
     # emcc's tree-shaker sometimes misses. Force the FS layer in.
@@ -175,7 +183,7 @@ without any sys-side cflag tweaks (verified empirically on emsdk 5.0.6).
 The `[env]` block above only matters if your project has its own C / C++
 deps via cc-rs that need to match the link-side ABI.
 
-## The game loop: `game_loop::run` vs Asyncify
+## The game loop: `game_loop::run` vs the classic loop
 
 raylib's standard loop on native looks like:
 
@@ -190,11 +198,14 @@ while !rl.window_should_close() {
 notion of "block": JavaScript is single-threaded and event-loop-driven,
 so a wasm function that doesn't return freezes the tab.
 
-The recipe above includes `-sASYNCIFY=1` (raylib's audio backend wants
-it anyway), so the classic loop works. `game_loop::run` is the
-alternative: it hands the per-frame closure to
+With `-sASYNCIFY=1` the classic loop still works on web, because
+`window_should_close()` reaches raylib's `WindowShouldClose`, which the
+web backend implements as `emscripten_sleep(12)` — the one
+Asyncify-served suspension point a synchronous loop yields through (it
+is also what paces the loop at roughly one frame per 12 ms sleep).
+`game_loop::run` is the alternative: it hands the per-frame closure to
 `emscripten_set_main_loop_arg` and lets the browser drive frames
-directly.
+directly, with no suspension point anywhere in the frame.
 
 ### `game_loop::run`
 
@@ -221,12 +232,21 @@ fn main() {
 The closure has to be `'static`, so any state crossing frames goes in
 via `move`. That's the only constraint.
 
-### Opting out of Asyncify
+### Dropping Asyncify
 
-Asyncify adds ~100 KB and a per-call overhead. If your game has no audio
-(no `InitAudioDevice`) and you use `game_loop::run` for the loop, drop
-`-sASYNCIFY=1` from the rustflags. Put it back the moment audio comes in
-or you switch back to the while-loop.
+Asyncify adds ~100 KB and a per-call overhead to every potentially
+suspending call chain. A `game_loop::run` game can drop `-sASYNCIFY=1`
+from the rustflags outright — audio included. Nothing on that path
+blocks: the frame loop is browser-driven, and miniaudio's web backend
+runs the ScriptProcessorNode path, which never sleeps (the
+`emscripten_sleep(1)` busy-wait inside miniaudio's AudioWorklet branch
+is not compiled unless `MA_ENABLE_AUDIO_WORKLETS` is defined alongside
+`-sAUDIO_WORKLET=1 -sWASM_WORKERS=1`). This is the standing model for
+the Usagi Engine web build, which links no ASYNCIFY and ships audio.
+
+Keep ASYNCIFY if you keep the classic while-loop: `window_should_close`
+is the loop's only yield point, and without Asyncify a blocking call on
+the main thread aborts the wasm (`unreachable: blocking wait`).
 
 ## Bundling assets
 
@@ -331,8 +351,10 @@ doesn't need this; pthread-enabled audio or worker threads would.
 - **Page hangs after a few seconds.** You dropped `-sASYNCIFY=1` while still
   using the classic `while !rl.window_should_close()` pattern. Put it back, or
   switch to `game_loop::run`.
-- **First call to `PlaySound` aborts the wasm.** Same root cause: ASYNCIFY is
-  off but raylib's audio backend needs it.
+- **Wasm aborts with `unreachable: blocking wait`.** Same root cause: a
+  blocking call (`emscripten_sleep`) ran on the main thread without
+  Asyncify — in practice the classic loop's `window_should_close`.
+  Switch to `game_loop::run` or restore `-sASYNCIFY=1`.
 - **`__cxa_find_matching_catch_*` at link time.** wasm-EH ABI mismatch. Make
   sure both `-sSUPPORT_LONGJMP=wasm` is in rustflags and your `[env]` block sets
   `CFLAGS_wasm32_unknown_emscripten = "-fwasm-exceptions

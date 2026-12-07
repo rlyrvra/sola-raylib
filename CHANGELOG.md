@@ -1,5 +1,29 @@
 # sola-raylib Changelog
 
+## (6.4.3-zeafy - Unreelased - marker only for reference) - December 7, 2026
+
+## Breaking
+- Dropping `-sASYNCIFY=1` but keeping it as a fallback.
+
+## (6.4.2-zeafy - Unreleased - marker only for reference) - December 2, 2026
+
+### Fixed
+
+- Web builds (`wasm32-unknown-emscripten`) link again. The CMake C flags for
+  the Web platform are now defined on **every host OS** (they were
+  Windows-only) and include `-fPIC`: rustc links a cdylib on this target as
+  an emscripten *side module*, and every object file in a side module must
+  be position-independent — without `-fPIC` the final `wasm-ld` failed with
+  `relocation R_WASM_MEMORY_ADDR_LEB cannot be used against symbol
+  '.L__const.ma_get_bytes_per_sample.sizes'; recompile with -fPIC` against
+  miniaudio's local data symbols (`raudio.c.o`), since modern emsdk emits
+  real wasm objects instead of the fastcomp-era LLVM bitcode that got PIC
+  codegen at link time. The flags also pin
+  `-fwasm-exceptions -sSUPPORT_LONGJMP=wasm`, so hosts that don't export
+  `EMCC_CFLAGS` now produce wasm-eh C objects that match rustc's link ABI
+  (Rust 1.93+ always links with `-fwasm-exceptions` here) instead of the
+  legacy JS-EH ABI that failed on `__cxa_find_matching_catch_*`.
+
 ## v6.4.1 - November 19, 2026
 
 ### Fixed

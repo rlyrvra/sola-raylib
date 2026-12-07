@@ -489,7 +489,14 @@ impl RaylibHandle {
 impl RaylibHandle {
     /// Checks if `KEY_ESCAPE` or Close icon was pressed, or if
     /// [`request_quit`](Self::request_quit) has been called.
-    /// Do not call on web unless you are compiling with asyncify.
+    ///
+    /// On web, raylib's C backend implements `WindowShouldClose` as
+    /// `emscripten_sleep(12)` — a blocking wait that needs `-sASYNCIFY=1`
+    /// and doubles as the classic loop's only yield point. A game driven
+    /// by [`game_loop::run`](crate::core::game_loop::run) never reaches it
+    /// there (the emscripten loop check is native-only); a classic
+    /// `while !rl.window_should_close()` loop must link ASYNCIFY or the
+    /// wasm aborts with `unreachable: blocking wait`. See `book/src/web.md`.
     #[inline]
     pub fn window_should_close(&self) -> bool {
         QUIT_REQUESTED.load(Ordering::Relaxed) || unsafe { ffi::WindowShouldClose() }

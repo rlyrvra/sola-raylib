@@ -69,6 +69,18 @@ unsafe fn unload_render_texture(t: ffi::RenderTexture2D) {
 }
 
 make_thin_wrapper!(Image, ffi::Image, ffi::UnloadImage);
+
+/// `Image` is safe to move across threads (so asset decode can run on
+/// pthread workers on emscripten, off the main thread). It is a plain
+/// CPU-side pixel buffer: `LoadImageFromMemory` hands back a `MemAlloc`
+/// heap block with no GL names, no thread-affine state and no interior
+/// handles, ownership transfers wholesale with the struct, and raylib's
+/// `UnloadImage` (the wrapper's `Drop`) is a plain `MemFree`, which is
+/// allocator-consistent regardless of which thread allocated or drops
+/// the block. Not `Sync`: two `&Image` handles would share the same
+/// freed-on-drop buffer.
+unsafe impl Send for Image {}
+
 make_thin_wrapper!(Texture2D, ffi::Texture2D, unload_texture);
 make_thin_wrapper!(WeakTexture2D, ffi::Texture2D, no_drop);
 make_thin_wrapper!(RenderTexture2D, ffi::RenderTexture2D, unload_render_texture);

@@ -92,10 +92,13 @@ jobs:
       - uses: mymindstorm/setup-emsdk@v14
         with:
           # Pinned: emsdk 5.0.7 ships a wasm-opt whose `--asyncify` pass
-          # fails on wasm built with `-fwasm-exceptions`. raylib's audio
-          # backend needs ASYNCIFY and rustc 1.93+ emits `-fwasm-exceptions`
-          # unconditionally on this target, so 5.0.7 cannot link our wasm.
-          # 5.0.6 has both passes working. See `book/src/web.md`.
+          # fails on wasm built with `-fwasm-exceptions`
+          # (`__asyncify_get_call_index does not exist`). The examples
+          # config keeps ASYNCIFY for the classic while-loops most examples
+          # still drive, and rustc 1.93+ emits `-fwasm-exceptions`
+          # unconditionally, so 5.0.7 cannot link those examples. A game on
+          # `game_loop::run` without ASYNCIFY is unaffected. See
+          # `book/src/web.md`.
           version: 5.0.6
           actions-cache-folder: emsdk-cache
 
@@ -105,7 +108,10 @@ jobs:
       - name: Build hello_raylib example (wasm)
         # `examples/.cargo/config.toml` supplies the link flags raylib
         # needs (USE_GLFW, ASYNCIFY, FORCE_FILESYSTEM, SUPPORT_LONGJMP,
-        # EXPORTED_RUNTIME_METHODS, ALLOW_MEMORY_GROWTH).
+        # EXPORTED_RUNTIME_METHODS, ALLOW_MEMORY_GROWTH). hello_raylib runs
+        # `game_loop::run`, so the ASYNCIFY flag is not required by this
+        # example itself — the config is shared by every example, and most
+        # still drive classic while-loops that need it.
         working-directory: examples
         run: cargo build --release --bin hello_raylib --target wasm32-unknown-emscripten
 

@@ -11,6 +11,12 @@
 rustflags = [
     "-C", "link-arg=-sUSE_GLFW=3",
     "-C", "link-arg=-sALLOW_MEMORY_GROWTH=1",
+    # Needed by the classic `while !rl.window_should_close()` loop most
+    # examples drive: WindowShouldClose's emscripten_sleep(12) is the one
+    # suspension point a synchronous loop yields through. Audio does not
+    # need ASYNCIFY (miniaudio's ScriptProcessorNode path never sleeps);
+    # a game on `game_loop::run` can drop this flag entirely. See
+    # book/src/web.md.
     "-C", "link-arg=-sASYNCIFY=1",
     "-C", "link-arg=-sFORCE_FILESYSTEM=1",
     "-C", "link-arg=-sSUPPORT_LONGJMP=wasm",

@@ -272,10 +272,7 @@ fn build_with_cmake(src_path: &str) {
             let ndk = android_ndk_root();
             let api = android_api_level();
             let android_platform = format!("android-{api}");
-            let toolchain_file = format!(
-                "{}/build/cmake/android.toolchain.cmake",
-                ndk.display()
-            );
+            let toolchain_file = format!("{}/build/cmake/android.toolchain.cmake", ndk.display());
             // Detect ANDROID_ABI using the target triple. Rust triple ->
             // NDK ABI; `x86` (i686) is included for completeness.
             let android_arch_abi = match target.as_str() {
@@ -284,11 +281,11 @@ fn build_with_cmake(src_path: &str) {
                 "x86_64-linux-android" => "x86_64",
                 "i686-linux-android" => "x86",
                 _ => panic!(
-                "Unsupported target triple for Android: {}\n\
+                    "Unsupported target triple for Android: {}\n\
                  (expected aarch64-linux-android, armv7-linux-androideabi, \
                  x86_64-linux-android or i686-linux-android)",
-                target
-            ),
+                    target
+                ),
             };
             // https://developer.android.com/ndk/guides/cmake#command-line_1
             // https://cmake.org/cmake/help/v3.31/manual/cmake-toolchains.7.html#cross-compiling-for-android-with-the-ndk
@@ -304,8 +301,8 @@ fn build_with_cmake(src_path: &str) {
             // re-export the framework entry under its own #[no_mangle]
             // symbol, which survives the cdylib version script that would
             // otherwise hide symbols pulled in from this static archive.
-            let builder = builder
-                .cflag("-DANativeActivity_onCreate=__sola_anative_activity_on_create");
+            let builder =
+                builder.cflag("-DANativeActivity_onCreate=__sola_anative_activity_on_create");
             builder
                 .define("CMAKE_SYSTEM_NAME", "Android")
                 .define("PLATFORM", "Android")
@@ -544,7 +541,10 @@ fn gen_bindings() {
         let ndk = android_ndk_root();
         let api = android_api_level();
         let tag = android_host_tag();
-        let sysroot = ndk.join("toolchains/llvm/prebuilt").join(tag).join("sysroot");
+        let sysroot = ndk
+            .join("toolchains/llvm/prebuilt")
+            .join(tag)
+            .join("sysroot");
         let sysroot_triple = match target.as_str() {
             "aarch64-linux-android" => "aarch64-linux-android",
             "armv7-linux-androideabi" => "arm-linux-androideabi",
@@ -557,7 +557,9 @@ fn gen_bindings() {
         // them, and libclang loaded from a shared library (no bundled
         // resource dir) looks for them there.
         let builtin_inc = std::fs::read_dir(
-            ndk.join("toolchains/llvm/prebuilt").join(tag).join("lib/clang"),
+            ndk.join("toolchains/llvm/prebuilt")
+                .join(tag)
+                .join("lib/clang"),
         )
         .ok()
         .and_then(|entries| {
@@ -705,7 +707,19 @@ fn emscripten_cmake_flags() -> String {
     //   bitcode got PIC codegen at final link time; real wasm objects don't.
     // -fwasm-exceptions / -sSUPPORT_LONGJMP=wasm: match the link-time ABI
     //   rustc uses on wasm32-unknown-emscripten (wasm EH + wasm longjmp).
-    "-fPIC -fwasm-exceptions -sSUPPORT_LONGJMP=wasm".to_string()
+    let mut flags = "-fPIC -fwasm-exceptions -sSUPPORT_LONGJMP=wasm".to_string();
+    // -pthread (compile side of `-sUSE_PTHREADS`): the engine's web build
+    //   links with `-sUSE_PTHREADS=1` (decode workers + SharedArrayBuffer)
+    //   and emcc requires the pthread ABI on every object, compile and link
+    //   alike — TLS model and atomics differ between the two modes, and
+    //   mixed objects link into subtle breakage instead of an error. The
+    //   engine's `.cargo/config.toml` sets `SOLA_WEB_PTHREADS=1` in its
+    //   `[env]` block; every other consumer (this repo's own examples)
+    //   leaves it unset and compiles non-pthread as before.
+    if env::var_os("SOLA_WEB_PTHREADS").map(|v| v == "1").unwrap_or(false) {
+        flags.push_str(" -pthread");
+    }
+    flags
 }
 
 fn emscripten_sysroot() -> Option<PathBuf> {
@@ -1290,10 +1304,7 @@ mod glue_tests {
 
     #[test]
     fn append_is_idempotent_and_self_upgrading() {
-        let dir = std::env::temp_dir().join(format!(
-            "sola-glue-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("sola-glue-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rcore_android.c");
         // Source tree shape the function expects: <root>/src/platforms/.
@@ -1456,4 +1467,3 @@ struct BuildSettings {
     pub platform_os: PlatformOS,
     pub bundled_glfw: bool,
 }
-
