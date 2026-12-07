@@ -716,7 +716,10 @@ fn emscripten_cmake_flags() -> String {
     //   engine's `.cargo/config.toml` sets `SOLA_WEB_PTHREADS=1` in its
     //   `[env]` block; every other consumer (this repo's own examples)
     //   leaves it unset and compiles non-pthread as before.
-    if env::var_os("SOLA_WEB_PTHREADS").map(|v| v == "1").unwrap_or(false) {
+    if env::var_os("SOLA_WEB_PTHREADS")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
         flags.push_str(" -pthread");
     }
     flags
