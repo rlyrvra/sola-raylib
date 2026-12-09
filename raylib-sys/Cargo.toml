@@ -34,6 +34,12 @@ opengl_21 = []
 # opengl_11 = [] I couldn't get this one working, the others were fine in my limited testing (unsure about wayland compatibility)
 opengl_es_20 = []
 opengl_es_30 = []
+# OpenGL 4.3 (core): compiles rlgl's compute pipeline in
+# (rlComputeShaderDispatch / rlLoadShaderBuffer / rlBindImageTexture are
+# GRAPHICS_API_OPENGL_43-only in rlgl.h) and makes rcore request a 4.3
+# context. Desktop Windows/Linux only — macOS GL tops out at 4.1 and the
+# Android/Web builds are GLES2, where these symbols don't exist.
+opengl_43 = []
 sdl = []
 
 # Disable raylib's built-in F12 screenshot keybind. Implemented by

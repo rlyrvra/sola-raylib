@@ -1,5 +1,29 @@
 # sola-raylib Changelog
 
+## (6.4.4-zeafy - Unreleased - marker only for reference) - December 9, 2026
+
+### Changed
+
+- **Desktop Windows/Linux builds now default to OpenGL 4.3** (previously CMake
+  fell back to 3.3 when no GL feature was selected). 4.3 is the only rlgl
+  configuration that compiles the compute pipeline in — `rlLoadShader` with
+  `RL_COMPUTE_SHADER`, `rlLoadShaderProgramCompute`, `rlComputeShaderDispatch`,
+  the SSBO functions (`rlLoadShaderBuffer`, `rlReadShaderBuffer`,
+  `rlBindShaderBuffer`, ...) and `rlBindImageTexture` are all
+  `#if defined(GRAPHICS_API_OPENGL_43)` in rlgl.h — and it makes rcore request
+  a 4.3 core context so glad actually loads the 4.3 entry points. The engine
+  uses this for its GPU compute API. Everything else is unchanged: macOS stays
+  at 3.3 (GL tops out at 4.1 there), Android and Web stay GLES2, and the
+  explicit `opengl_33` / `opengl_21` / `opengl_es_20` / `opengl_es_30`
+  features still override the default.
+
+### Added
+
+- `opengl_43` opt-in feature (`sola-raylib/opengl_43`) that forces
+  `OPENGL_VERSION=4.3` where the platform default wouldn't select it. Not to
+  be combined with Android/Web targets (they are GLES2; the 4.3-only rlgl
+  symbols don't exist there and the context request would fail).
+
 ## (6.4.3-zeafy - Unreelased - marker only for reference) - December 7, 2026
 
 ## Breaking

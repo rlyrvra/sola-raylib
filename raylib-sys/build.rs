@@ -208,6 +208,17 @@ fn build_with_cmake(src_path: &str) {
         #[cfg(all(feature = "software_render", not(feature = "platform_memory")))]
         builder.define("OPENGL_VERSION", "Software");
 
+        // OpenGL 4.3: the only rlgl configuration that compiles the compute
+        // pipeline in (rlComputeShaderDispatch, rlLoadShaderBuffer & co are
+        // all `#if defined(GRAPHICS_API_OPENGL_43)` in rlgl.h), because glad
+        // loads the 4.3 entry points and rcore requests a 4.3 core context.
+        // Opt-in: the default stays whatever CMake picks (3.3 on desktop, ES2
+        // on Android/Web), so existing downstreams are untouched. Callers on
+        // targets without a 4.3 driver story (macOS tops out at 4.1, Android
+        // and Web build GLES2) must not enable this.
+        #[cfg(feature = "opengl_43")]
+        builder.define("OPENGL_VERSION", "4.3");
+
         // Once again felt this was necessary incase a default was changed :)
         #[cfg(not(any(
             feature = "opengl_33",
@@ -215,10 +226,28 @@ fn build_with_cmake(src_path: &str) {
             // feature = "opengl_11",
             feature = "opengl_es_20",
             feature = "opengl_es_30",
+            feature = "opengl_43",
             feature = "software_render",
             feature = "platform_memory"
         )))]
-        builder.define("OPENGL_VERSION", "OFF");
+        {
+            // Desktop Windows/Linux defaults to OpenGL 4.3: the only rlgl
+            // configuration that compiles the compute pipeline in
+            // (rlComputeShaderDispatch / rlLoadShaderBuffer & co are
+            // GRAPHICS_API_OPENGL_43-only in rlgl.h) and the context version
+            // that makes glad load the 4.3 entry points. Everything else
+            // keeps CMake's per-platform default — 3.3 on desktop (also the
+            // floor for macOS, whose GL tops out at 4.1), ES2 on Android and
+            // Web — so those targets are untouched. The explicit GL features
+            // above still override, and `opengl_43` forces 4.3 where the
+            // default wouldn't.
+            let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+            if target_os == "windows" || target_os == "linux" {
+                builder.define("OPENGL_VERSION", "4.3");
+            } else {
+                builder.define("OPENGL_VERSION", "OFF");
+            }
+        }
     }
 
     // Disable raylib's built-in F12-screenshot keybind.
